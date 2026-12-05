@@ -94,7 +94,10 @@ const LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'release-notes',
 ])
 
-const CONTEXT_OVERFLOW = /prompt is too long|context (?:window|length)[^.]*(?:exceed|overflow|too long)|too many tokens|maximum context/i
+const CONTEXT_OVERFLOW = /prompt is too long|context (?:window|length)[^.\r\n]{0,80}(?:exceed|overflow|too long)|too many tokens|maximum context/i
+const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]{0,256}(?:\x07|\x1b\\)|[@-Z\\-_])/g
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]+/g
+const SECRET_ECHO = /\bBearer [A-Za-z0-9._~+/=-]{8,}|\bsk-[A-Za-z0-9_-]{10,}/gi
 
 export function classifyFailure(input: FailureInput): Verdict {
   const turnReason = input.turnReason ?? null
@@ -162,20 +165,21 @@ export function reasonNoun(cause: string, windowName: string | null, untilAt: nu
 }
 
 export function backoffMs(attempt: number, jitter: number, hintMs: number | null): number {
-  const n = Math.max(1, Math.floor(attempt))
+  const n = Number.isFinite(attempt) ? Math.max(1, Math.floor(attempt)) : 1
   const raw = Math.min(BASE_BACKOFF_MS * 2 ** (n - 1), BACKOFF_CAP_MS)
-  const unit = Math.min(1, Math.max(0, jitter))
+  const unit = Number.isFinite(jitter) ? Math.min(1, Math.max(0, jitter)) : 0.5
   const jittered = Math.round(raw * (0.8 + 0.4 * unit))
-  if (hintMs === null) return jittered
+  if (hintMs === null || !Number.isFinite(hintMs)) return jittered
   return Math.max(jittered, Math.min(Math.max(0, hintMs), RETRY_AFTER_MAX_MS))
 }
 
 export function retryAfterHintMs(details: string): number | null {
-  const found = /retry[- ]after\D{0,12}(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?)?/i.exec(details)
+  const found = /retry[- ]after\D{0,12}(\d+(?:\.\d+)?)\s{0,4}(ms|milliseconds?|s|secs?|seconds?)?/i.exec(details)
   if (found === null) return null
   const value = Number(found[1])
-  if (!Number.isFinite(value)) return null
-  return found[2] !== undefined && /^(ms$|milli)/i.test(found[2]) ? value : value * 1000
+  if (!Number.isFinite(value) || value < 0) return null
+  const ms = found[2] !== undefined && /^(ms$|milli)/i.test(found[2]) ? value : value * 1000
+  return Number.isFinite(ms) ? ms : null
 }
 
 export function windowOf(text: string): string | null {
@@ -208,9 +212,20 @@ const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Se
 
 type Parts = { y: number; mo: number; d: number; h: number; mi: number; s: number }
 
+export function isValidZone(zone: string): boolean {
+  if (zone === '' || zone.length > 64) return false
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone })
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function partsIn(utc: number, zone: string): Parts {
+  const safeZone = isValidZone(zone) ? zone : 'UTC'
   const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: zone,
+    timeZone: safeZone,
     hourCycle: 'h23',
     year: 'numeric',
     month: '2-digit',
@@ -244,22 +259,33 @@ export function zonedToUtc(y: number, mo: number, d: number, h: number, mi: numb
 }
 
 export function parseReset(text: string, now: number, fallbackZone: string): { at: number; zone: string } | null {
-  const found = /resets?\s+(?:([A-Za-z]{3,9})\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i.exec(text)
+  const found = /resets?\s{1,8}(?:([A-Za-z]{3,9})\s{1,8}(\d{1,2}),?\s{1,8})?(\d{1,2})(?::(\d{2}))?\s{0,4}(am|pm)?(?:\s{0,4}\(([^)\r\n]{1,64})\))?/i.exec(text)
   if (found === null) return null
   const monthName = found[1]
   const day = found[2] === undefined ? null : Number(found[2])
   let hour = Number(found[3])
   const minute = found[4] === undefined ? 0 : Number(found[4])
   const meridiem = found[5]?.toLowerCase() ?? null
-  const zone = found[6] ?? fallbackZone
-  if (meridiem !== null) hour = (hour % 12) + (meridiem === 'pm' ? 12 : 0)
+  const rawZone = found[6]?.trim()
+  if (rawZone !== undefined && !isValidZone(rawZone)) return null
+  const zone = rawZone ?? (isValidZone(fallbackZone) ? fallbackZone : 'UTC')
+  if (meridiem !== null) {
+    if (hour < 1 || hour > 12) return null
+    hour = (hour % 12) + (meridiem === 'pm' ? 12 : 0)
+  }
   if (hour > 23 || minute > 59) return null
   const monthIndex = monthName === undefined ? -1 : MONTHS.indexOf(monthName.slice(0, 3).toLowerCase())
-  if (monthName !== undefined && (monthIndex < 0 || day === null)) return null
+  if (monthName !== undefined && (monthIndex < 0 || day === null || day < 1 || day > 31)) return null
   const today = partsIn(now, zone)
   if (monthIndex >= 0 && day !== null) {
-    let at = zonedToUtc(today.y, monthIndex + 1, day, hour, minute, zone)
-    if (at < now - DAY_MS * 1.5) at = zonedToUtc(today.y + 1, monthIndex + 1, day, hour, minute, zone)
+    let year = today.y
+    let at = zonedToUtc(year, monthIndex + 1, day, hour, minute, zone)
+    if (at < now - DAY_MS * 1.5) {
+      year = today.y + 1
+      at = zonedToUtc(year, monthIndex + 1, day, hour, minute, zone)
+    }
+    const check = new Date(Date.UTC(year, monthIndex, day))
+    if (check.getUTCMonth() !== monthIndex || check.getUTCDate() !== day) return null
     return { at, zone }
   }
   const at = zonedToUtc(today.y, today.mo, today.d, hour, minute, zone)
@@ -272,7 +298,8 @@ export function parseReset(text: string, now: number, fallbackZone: string): { a
 }
 
 export function countdown(ms: number): string {
-  const total = Math.max(0, Math.ceil(ms / 1000))
+  const safe = Number.isFinite(ms) ? ms : 0
+  const total = Math.max(0, Math.ceil(safe / 1000))
   const days = Math.floor(total / 86400)
   const hours = Math.floor((total % 86400) / 3600)
   const minutes = Math.floor((total % 3600) / 60)
@@ -321,6 +348,26 @@ export function cappedPush<T>(list: readonly T[], item: T, cap: number): T[] {
   return next.length > cap ? next.slice(next.length - cap) : next
 }
 
+export function cappedRecord<T>(record: Readonly<Record<string, T>>, cap: number, keep?: string): Record<string, T> {
+  const entries = Object.entries(record)
+  if (entries.length <= cap) return { ...record }
+  const out: Record<string, T> = {}
+  const kept = keep !== undefined && Object.prototype.hasOwnProperty.call(record, keep) ? record[keep] : undefined
+  const limit = kept !== undefined ? Math.max(0, cap - 1) : cap
+  const tail = entries.filter(([key]) => key !== keep).slice(-limit)
+  if (kept !== undefined && keep !== undefined) out[keep] = kept
+  for (const [key, value] of tail) out[key] = value
+  return out
+}
+
+export function sanitizeLabel(text: string, max = 120): string {
+  return text.replace(ANSI_ESCAPE, '').replace(CONTROL_CHARS, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+}
+
+export function sanitizeId(text: string, max = 80): string {
+  return text.replace(ANSI_ESCAPE, '').replace(CONTROL_CHARS, '').replace(/\s+/g, '').slice(0, max)
+}
+
 export function capitalize(text: string): string {
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 }
@@ -342,8 +389,16 @@ export function attemptText(attempt: number, of: number): string {
 const LEADING_KIND = /^(?:rate_limit|overloaded|server_error|unknown|billing_error|authentication_failed|oauth_org_not_allowed|account_on_hold|verification_required|invalid_request|model_not_found|max_output_tokens|cloud_credential_error)\s+/
 
 export function cleanMessage(details: string): string {
-  const cut = details.split(' (error type')[0] ?? ''
-  return cut.replace(/,?\s*request id \S+/gi, '').replace(LEADING_KIND, '').replace(/\s+/g, ' ').trim()
+  const cut = (details.split(' (error type')[0] ?? '').slice(0, 4096)
+  return cut
+    .replace(ANSI_ESCAPE, '')
+    .replace(CONTROL_CHARS, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/,?\s?request id \S+/gi, '')
+    .replace(SECRET_ECHO, '[redacted]')
+    .replace(LEADING_KIND, '')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 export function fitText(text: string, width: number): string {
@@ -367,7 +422,8 @@ export function localZone(): string {
 }
 
 export function fixedClock(ms: number): string {
-  const total = Math.min(99 * 3600 + 59 * 60 + 59, Math.max(0, Math.ceil(ms / 1000)))
+  const safe = Number.isFinite(ms) ? ms : 0
+  const total = Math.min(99 * 3600 + 59 * 60 + 59, Math.max(0, Math.ceil(safe / 1000)))
   const hours = Math.floor(total / 3600)
   const minutes = Math.floor((total % 3600) / 60)
   const seconds = total % 60
@@ -376,11 +432,13 @@ export function fixedClock(ms: number): string {
 }
 
 export function percentText(fraction: number): string {
-  return `${String(Math.round(Math.min(1, Math.max(0, fraction)) * 100)).padStart(3, ' ')}%`
+  const safe = Number.isFinite(fraction) ? fraction : 0
+  return `${String(Math.round(Math.min(1, Math.max(0, safe)) * 100)).padStart(3, ' ')}%`
 }
 
 export function barText(fraction: number, width: number): string {
-  const filled = Math.round(Math.min(1, Math.max(0, fraction)) * width)
+  const safe = Number.isFinite(fraction) ? fraction : 0
+  const filled = Math.round(Math.min(1, Math.max(0, safe)) * width)
   return `${'━'.repeat(filled)}${'─'.repeat(width - filled)}`
 }
 
@@ -391,7 +449,7 @@ export function clockTime(at: number, zone: string): string {
 }
 
 export function parseAgentFailure(text: string): { label: string; details: string } | null {
-  const found = /Agent "([^"]+)" failed:\s*([\s\S]*)/.exec(text)
+  const found = /^\s*Agent "([^"\r\n]{1,200})" failed:\s*([\s\S]*)/.exec(text)
   if (found === null) return null
   return { label: found[1] ?? '', details: found[2] ?? '' }
 }

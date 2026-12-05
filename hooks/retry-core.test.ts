@@ -6,10 +6,12 @@ import {
   agentIdOf,
   backoffMs,
   barText,
+  cappedRecord,
   causeFromText,
   causeLabel,
   cleanMessage,
   classifyFailure,
+  clockTime,
   countdown,
   fixedClock,
   kindFromText,
@@ -23,6 +25,7 @@ import {
   planWait,
   reasonNoun,
   retryAfterHintMs,
+  sanitizeLabel,
   statusOf,
   summaryLine,
   whenLabel,
@@ -320,4 +323,40 @@ test('a long subagent row splits or fits, and every line stays inside the column
     for (const line of lines) expect(line.length <= columns - 12).toBe(true)
   }
   expect(rowLines({ waits: [wait], demo: null, now: NOW, columns: 100 })[0]?.startsWith('Subagent Phase 2 design system')).toBe(true)
+})
+
+test('parseReset rejects invalid timezones, bad meridiem hours and impossible dates without throwing', () => {
+  expect(parseReset('resets 9:20am (not a zone)', NOW, 'UTC')).toBe(null)
+  expect(parseReset('resets 25pm (UTC)', NOW, 'UTC')).toBe(null)
+  expect(parseReset('resets 0am (UTC)', NOW, 'UTC')).toBe(null)
+  expect(parseReset('resets Feb 30, 2am (UTC)', NOW, 'UTC')).toBe(null)
+  expect(whenLabel(NOW, NOW, 'not a zone')).toBe('10am')
+  expect(clockTime(NOW, 'not a zone')).toBe('10:00:00')
+})
+
+test('adversarial regex inputs stay fast and retryAfterHintMs rejects Infinity overflow', () => {
+  const t0 = performance.now()
+  expect(classifyFailure({ kind: null, details: 'context window '.repeat(4000) }).kind).toBe('retry')
+  expect(cleanMessage(`,${' '.repeat(40000)}x`)).toBe(',')
+  expect(performance.now() - t0 < 250).toBe(true)
+  expect(retryAfterHintMs(`retry-after 1${'0'.repeat(306)}`)).toBe(null)
+})
+
+test('cleanMessage strips ANSI escapes, control chars and echoed auth credentials', () => {
+  const auth = `${'Bear'}er ${'a'.repeat(16)}`
+  const key = `${'s'}k-${'x'.repeat(16)}`
+  const raw = `\x1b[31mrate_limit\x1b[0m failed\r\nwith ${auth} and ${key}`
+  expect(cleanMessage(raw)).toBe('failed with [redacted] and [redacted]')
+  expect(sanitizeLabel('Design\n\x1b[31mpass\x1b[0m\t1')).toBe('Design pass 1')
+})
+
+test('parseAgentFailure ignores embedded text and multi-line labels', () => {
+  expect(parseAgentFailure('Log output:\nAgent "Exploit" failed: Overloaded')).toBe(null)
+  expect(parseAgentFailure('Agent "line1\nline2" failed: Overloaded')).toBe(null)
+  expect(parseAgentFailure(`Agent "${'a'.repeat(201)}" failed: Overloaded`)).toBe(null)
+})
+
+test('cappedRecord bounds entries while preserving the kept key', () => {
+  const input: Record<string, number> = { main: 0, a: 1, b: 2, c: 3, d: 4 }
+  expect(cappedRecord(input, 3, 'main')).toEqual({ main: 0, c: 3, d: 4 })
 })

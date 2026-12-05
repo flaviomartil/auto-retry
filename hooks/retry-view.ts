@@ -59,7 +59,8 @@ function fitRow(head: string, tail: string, width: number): string[] {
 }
 
 export function rowLines(input: ViewInput & { columns: number }): string[] {
-  const available = Math.max(20, input.columns - BUTTON_CELLS)
+  const cols = Number.isFinite(input.columns) ? input.columns : 80
+  const available = Math.max(20, cols - BUTTON_CELLS)
   const chosen = orderWaits(input.waits)[0]
   if (chosen !== undefined) {
     const prefix = chosen.agentId === null ? '' : `Subagent ${chosen.label}: `

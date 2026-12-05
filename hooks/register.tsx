@@ -29,7 +29,7 @@ function commandNameOf(text: string, commandName: string | undefined): string | 
   if (commandName !== undefined) return commandName
   const trimmed = text.trimStart()
   if (!trimmed.startsWith('/')) return undefined
-  return trimmed.slice(1).split(/\s+/)[0]
+  return /^\/(\S+)/.exec(trimmed)?.[1]
 }
 
 function startsModelTurn(text: string, commandName: string | undefined): boolean {

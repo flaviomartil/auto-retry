@@ -12,6 +12,7 @@ import {
   UNKNOWN_ATTEMPTS,
   agentIdOf,
   cappedPush,
+  cappedRecord,
   causeShort,
   classifyFailure,
   cleanMessage,
@@ -26,6 +27,8 @@ import {
   planWait,
   reasonNoun,
   retryAfterHintMs,
+  sanitizeId,
+  sanitizeLabel,
   statusOf,
   summaryLine,
   windowLabel,
@@ -37,8 +40,14 @@ import { orderWaits, statusLineOf, summaryOf } from './retry-view'
 export const PLUGIN = 'auto-retry'
 export const PANE = 'auto-retry'
 const HANDLED_CAP = 200
+const MAP_CAP = 200
+const AGENT_FOLD_CAP = 100
 const TIMELINE_CAP = 12
 const PERSON_TURN_CAP = 20
+const MAX_WAIT_MINUTES_CAP = 14 * 24 * 60
+const MAX_ATTEMPTS_CAP = 100
+const MAX_TIMER_MS = 2_147_000_000
+const RECENT_TTL_MS = PAIR_MS * 10
 const PREFS_KEY = 'prefs'
 const LIFETIME_KEY = 'lifetime'
 const MAIN = 'main'
@@ -83,8 +92,12 @@ export function bindOptions(options: PluginOptions): void {
 
 function ceilings(): { maxWaitMs: number; maxAttempts: number } {
   const o = settings
-  const minutes = typeof o.maxWaitMinutes === 'number' && o.maxWaitMinutes > 0 ? o.maxWaitMinutes : DEFAULT_MAX_WAIT_MINUTES
-  const attempts = typeof o.maxAttempts === 'number' && o.maxAttempts >= 1 ? Math.floor(o.maxAttempts) : DEFAULT_MAX_ATTEMPTS
+  const minutes = typeof o.maxWaitMinutes === 'number' && Number.isFinite(o.maxWaitMinutes) && o.maxWaitMinutes > 0
+    ? Math.min(o.maxWaitMinutes, MAX_WAIT_MINUTES_CAP)
+    : DEFAULT_MAX_WAIT_MINUTES
+  const attempts = typeof o.maxAttempts === 'number' && Number.isFinite(o.maxAttempts) && o.maxAttempts >= 1
+    ? Math.min(Math.floor(o.maxAttempts), MAX_ATTEMPTS_CAP)
+    : DEFAULT_MAX_ATTEMPTS
   return { maxWaitMs: minutes * 60_000, maxAttempts: attempts }
 }
 
@@ -106,14 +119,22 @@ function interrupted(seq: number): boolean {
   return seq !== interruptSeq
 }
 
+function isFiniteCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
 function isLifetime(value: unknown): value is Lifetime {
-  return typeof value === 'object' && value !== null && 'retries' in value && 'recovered' in value && 'gaveUp' in value
+  if (typeof value !== 'object' || value === null) return false
+  const rec = value as Record<string, unknown>
+  return isFiniteCount(rec['retries']) && isFiniteCount(rec['recovered']) && isFiniteCount(rec['gaveUp'])
 }
 
 async function bump($: EngineInterface, field: keyof Lifetime): Promise<void> {
   try {
     const raw: unknown = await $.store.get(LIFETIME_KEY)
-    const base: Lifetime = isLifetime(raw) ? raw : { retries: 0, recovered: 0, gaveUp: 0 }
+    const base: Lifetime = isLifetime(raw)
+      ? { retries: raw.retries, recovered: raw.recovered, gaveUp: raw.gaveUp }
+      : { retries: 0, recovered: 0, gaveUp: 0 }
     await $.store.set(LIFETIME_KEY, { ...base, [field]: base[field] + 1 })
   } catch {
     return
@@ -154,7 +175,7 @@ async function labelOf($: EngineInterface, loop: string): Promise<string> {
   const id = agentIdOf(loop)
   if (id === null) return 'Main conversation'
   const hit = (await listAgents($)).find(agent => agent.id === id)
-  return hit?.description ?? id
+  return sanitizeLabel(hit?.description ?? id) || sanitizeId(id) || 'subagent'
 }
 
 function giveUpToast(loop: string, label: string, reason: string): string {
@@ -219,14 +240,15 @@ async function tick($: EngineInterface): Promise<void> {
 async function arm($: EngineInterface): Promise<void> {
   timer?.cancel()
   timer = null
-  const pending = Object.values(await read($, waits))
+  const pending = Object.values(await read($, waits)).filter(w => Number.isFinite(w.dueAt))
   if (pending.length === 0) {
     if ((await read($, demo)) === null) stopTicker()
     return
   }
   const now = await $.clock.now()
   const dueAt = Math.min(...pending.map(w => w.dueAt))
-  timer = $.clock.after(Math.max(DUE_FLOOR_MS, dueAt - now), () => {
+  const delay = Math.min(MAX_TIMER_MS, Math.max(DUE_FLOOR_MS, dueAt - now))
+  timer = $.clock.after(delay, () => {
     timer = null
     void fire($, false).catch(() => undefined)
   })
@@ -254,8 +276,24 @@ async function setEntry($: EngineInterface, id: string, patch: { state: RetryEnt
   await update($, timeline, list => list.map(entry => (entry.id === id ? { ...entry, ...patch } : entry)), { lasts: 'transcript' })
 }
 
+function mergeAgents(existing: readonly RetryWait[], added: readonly RetryWait[]): RetryWait[] {
+  const seen = new Set(existing.map(a => a.loop))
+  const merged = [...existing]
+  for (const agent of added) {
+    if (seen.has(agent.loop)) continue
+    seen.add(agent.loop)
+    merged.push({ ...agent, agents: [] })
+  }
+  return merged.slice(-AGENT_FOLD_CAP)
+}
+
 function listLine(list: readonly RetryWait[]): string {
-  return list.map(w => (w.agentId === null ? w.label : `${w.label} (id ${w.agentId})`)).join('; ')
+  return list.map(w => {
+    const label = sanitizeLabel(w.label) || 'subagent'
+    if (w.agentId === null) return label
+    const id = sanitizeId(w.agentId)
+    return id === '' ? label : `${label} (id ${id})`
+  }).join('; ')
 }
 
 function resumeText(w: RetryWait): string {
@@ -302,11 +340,12 @@ async function sendTo($: EngineInterface, agentId: string, text: string): Promis
 }
 
 async function markNotSent($: EngineInterface, affected: readonly RetryWait[], reason: string): Promise<void> {
+  const safeReason = sanitizeLabel(reason, 200) || 'refused'
   for (const w of affected) {
-    await setEntry($, w.entryId, { state: 'not_sent', outcome: `not sent: ${reason}` })
+    await setEntry($, w.entryId, { state: 'not_sent', outcome: `not sent: ${safeReason}` })
     await update($, incidents, cur => omitKeys(cur, [w.loop]), { lasts: 'transcript' })
   }
-  $.ui.toast(`Auto-retry could not resume: ${reason}`, { timeoutMs: 15000 })
+  $.ui.toast(`Auto-retry could not resume: ${safeReason}`, { timeoutMs: 15000 })
 }
 
 async function credit($: EngineInterface, w: RetryWait, now: number, outcome: string): Promise<void> {
@@ -337,7 +376,7 @@ async function deliverAgent($: EngineInterface, seq: number, w: RetryWait, now: 
   if (w.agentId === null) return 'refused'
   const live = (await read($, waits))[w.loop]
   if (live === undefined || live.token !== w.token) return 'skip'
-  await update($, resumed, cur => ({ ...cur, [w.loop]: 'pending' }), { lasts: 'transcript' })
+  await update($, resumed, cur => cappedRecord({ ...cur, [w.loop]: 'pending' }, MAP_CAP, MAIN), { lasts: 'transcript' })
   if (interrupted(seq)) {
     await update($, resumed, cur => omitKeys(cur, [w.loop]), { lasts: 'transcript' })
     return 'skip'
@@ -353,7 +392,7 @@ async function deliverAgent($: EngineInterface, seq: number, w: RetryWait, now: 
 }
 
 async function fireMain($: EngineInterface, seq: number, main: RetryWait, now: number): Promise<void> {
-  await update($, resumed, cur => ({ ...cur, [MAIN]: 'pending' }), { lasts: 'transcript' })
+  await update($, resumed, cur => cappedRecord({ ...cur, [MAIN]: 'pending' }, MAP_CAP, MAIN), { lasts: 'transcript' })
   if (interrupted(seq)) {
     await update($, resumed, cur => omitKeys(cur, [MAIN]), { lasts: 'transcript' })
     return
@@ -397,7 +436,7 @@ async function runFire($: EngineInterface, seq: number, force: boolean): Promise
       await update($, waits, cur => {
         const current = cur[MAIN]
         if (current === undefined) return cur
-        return { ...omitKeys(cur, dead.map(w => w.loop)), [MAIN]: { ...current, agents: [...current.agents, ...dead.map(w => ({ ...w, agents: [] }))] } }
+        return { ...omitKeys(cur, dead.map(w => w.loop)), [MAIN]: { ...current, agents: mergeAgents(current.agents, dead) } }
       }, { lasts: 'transcript' })
       for (const w of dead) await setEntry($, w.entryId, { state: 'waiting', outcome: 'listed in the main prompt' })
     }
@@ -447,6 +486,7 @@ async function giveUp($: EngineInterface, loop: string, label: string, reason: s
     })
   }
   await update($, incidents, cur => omitKeys(cur, [loop]), { lasts: 'transcript' })
+  await update($, resumed, cur => omitKeys(cur, [loop]), { lasts: 'transcript' })
   await arm($)
   await refreshStatus($)
   $.ui.toast(giveUpToast(loop, label, reason), { timeoutMs: 15000 })
@@ -546,15 +586,22 @@ async function runFailure($: EngineInterface, f: Failure): Promise<void> {
     }
     const known = (await read($, deferred))[f.loop]
     if (known !== undefined && known.turnId === turnId) return
-    await update($, deferred, cur => ({ ...cur, [f.loop]: { loop: f.loop, turnId, at: now } }), { lasts: 'transcript' })
+    await update($, deferred, cur => cappedRecord({ ...cur, [f.loop]: { loop: f.loop, turnId, at: now } }, MAP_CAP, MAIN), { lasts: 'transcript' })
     armSettle($, f.loop, SETTLE_GRACE_MS)
     return
   }
   if (key !== null) await markHandled($, key)
-  await update($, recent, cur => ({ ...cur, [f.loop]: now }), { lasts: 'transcript' })
+  await update($, recent, cur => {
+    const pruned: Record<string, number> = {}
+    for (const [k, at] of Object.entries(cur)) {
+      if (now - at < RECENT_TTL_MS) pruned[k] = at
+    }
+    pruned[f.loop] = now
+    return cappedRecord(pruned, MAP_CAP, MAIN)
+  }, { lasts: 'transcript' })
   await update($, deferred, cur => omitKeys(cur, [f.loop]), { lasts: 'transcript' })
   clearSettle(f.loop)
-  const label = f.label ?? (await labelOf($, f.loop))
+  const label = f.label !== null ? (sanitizeLabel(f.label) || 'subagent') : (await labelOf($, f.loop))
   const verdict = classifyFailure({ kind: f.kind, details: f.details, turnReason: f.turnReason })
   if (verdict.kind === 'ignore') return
   if (verdict.kind === 'stop') {
@@ -631,6 +678,8 @@ async function runCancelAll($: EngineInterface, outcome: string, notify: boolean
   await update($, waits, () => ({}), { lasts: 'transcript' })
   await update($, incidents, () => ({}), { lasts: 'transcript' })
   await update($, deferred, () => ({}), { lasts: 'transcript' })
+  await update($, resumed, () => ({}), { lasts: 'transcript' })
+  await update($, recent, () => ({}), { lasts: 'transcript' })
   for (const pending of settleTimers.values()) pending.cancel()
   settleTimers.clear()
   if ((await read($, demo)) !== null) {
@@ -658,7 +707,8 @@ async function runOtherPlugin($: EngineInterface, name: string): Promise<void> {
   const now = await $.clock.now()
   const main = (await read($, waits))[MAIN]
   if (main === undefined) return
-  await closeMain($, main, 'superseded', `resumed by ${name}`, now)
+  const safeName = sanitizeLabel(name, 80) || 'another plugin'
+  await closeMain($, main, 'superseded', `resumed by ${safeName}`, now)
   await arm($)
   await refreshStatus($)
 }
@@ -687,22 +737,39 @@ async function runNotice($: EngineInterface, text: string): Promise<void> {
   const kind = kindFromText(parsed.details)
   if (classifyFailure({ kind, details: parsed.details, turnReason: null }).kind !== 'retry') return
   const candidates = (await listAgents($)).filter(agent => agent.description === parsed.label)
+  if (candidates.length === 0) return
+  const now = await $.clock.now()
   const turnMap = await read($, turns)
   const seen = await read($, handled)
-  const failedAgent = candidates.find(agent => seen.includes(`${loopOf(agent.id)}|${turnMap[loopOf(agent.id)] ?? ''}`))
+  const currentWaits = await read($, waits)
+  const currentIncidents = await read($, incidents)
+  const recentMap = await read($, recent)
+  const failedAgent = candidates.find(agent => {
+    const candidateLoop = loopOf(agent.id)
+    const last = recentMap[candidateLoop]
+    return (
+      currentWaits[candidateLoop] !== undefined ||
+      currentIncidents[candidateLoop] !== undefined ||
+      seen.includes(`${candidateLoop}|${turnMap[candidateLoop] ?? ''}`) ||
+      (last !== undefined && now - last < PAIR_MS)
+    )
+  })
   const picked = failedAgent ?? (candidates.length === 1 ? candidates[0] : undefined)
-  const loop = picked === undefined ? `named:${parsed.label}` : loopOf(picked.id)
-  if ((await read($, waits))[loop] !== undefined) return
-  if ((await read($, incidents))[loop] !== undefined) return
-  await runFailure($, { loop, label: parsed.label, turnId: null, kind, details: parsed.details, turnReason: null, source: 'notice' })
+  const safeLabel = sanitizeLabel(parsed.label)
+  if (safeLabel === '') return
+  const loop = picked === undefined ? `named:${safeLabel}` : loopOf(picked.id)
+  if (currentWaits[loop] !== undefined) return
+  if (currentIncidents[loop] !== undefined) return
+  await runFailure($, { loop, label: safeLabel, turnId: null, kind, details: parsed.details, turnReason: null, source: 'notice' })
 }
 
 async function runStartDemo($: EngineInterface, seconds: number): Promise<void> {
+  const safeSeconds = Number.isFinite(seconds) ? Math.min(600, Math.max(1, Math.floor(seconds))) : 10
   const now = await $.clock.now()
   demoTimer?.cancel()
   const id = `demo-${now}`
-  await update($, demo, () => ({ id, entryId: id, armedAt: now, dueAt: now + seconds * 1000 }))
-  demoTimer = $.clock.after(seconds * 1000, () => {
+  await update($, demo, () => ({ id, entryId: id, armedAt: now, dueAt: now + safeSeconds * 1000 }))
+  demoTimer = $.clock.after(safeSeconds * 1000, () => {
     demoTimer = null
     void endDemo($, id).catch(() => undefined)
   })
@@ -746,7 +813,7 @@ async function runSetOn($: EngineInterface, value: boolean): Promise<void> {
   try {
     await $.store.set(PREFS_KEY, { isOn: value })
   } catch {
-    return
+    // Preference write is best-effort; still apply runtime state changes.
   }
   if (!value) await runCancelAll($, 'turned off', false)
   await arm($)
@@ -804,7 +871,7 @@ async function runRestore($: EngineInterface, source: string): Promise<void> {
     })
   }
   const remaining = omitKeys(all, subs.map(sub => sub.loop))
-  await update($, waits, () => ({ ...remaining, [MAIN]: { ...base, agents: [...base.agents, ...restarted] } }), { lasts: 'transcript' })
+  await update($, waits, () => ({ ...remaining, [MAIN]: { ...base, agents: mergeAgents(base.agents, restarted) } }), { lasts: 'transcript' })
   await update($, incidents, cur => omitKeys(cur, subs.map(sub => sub.loop)), { lasts: 'transcript' })
   await arm($)
   await refreshStatus($)
@@ -815,7 +882,10 @@ async function runResume($: EngineInterface): Promise<void> {
   await loadPrefs($)
   await update($, demo, () => null)
   const now = await $.clock.now()
-  for (const d of Object.values(await read($, deferred))) armSettle($, d.loop, Math.max(0, d.at + SETTLE_GRACE_MS - now))
+  for (const d of Object.values(await read($, deferred))) {
+    const delay = Number.isFinite(d.at) ? Math.min(SETTLE_GRACE_MS, Math.max(0, d.at + SETTLE_GRACE_MS - now)) : 0
+    armSettle($, d.loop, delay)
+  }
   await arm($)
   await refreshStatus($)
 }
@@ -863,6 +933,9 @@ export function clearedConversation($: EngineInterface): Promise<void> {
 }
 
 export function sessionEnded($: EngineInterface, reason: string): Promise<void> {
+  liveTurns.clear()
+  personTurns.length = 0
+  pendingPersonTurn = false
   if (reason === 'clear') return clearedConversation($)
   clearTimers()
   return Promise.resolve()
@@ -888,13 +961,23 @@ export function startDemo($: EngineInterface, seconds: number): Promise<void> {
 export async function turnStarted($: EngineInterface, agentId: string | null, turnId: string): Promise<void> {
   const loop = loopOf(agentId)
   liveTurns.set(loop, turnId)
-  await update($, turns, cur => ({ ...cur, [loop]: turnId }), { lasts: 'transcript' })
+  if (liveTurns.size > MAP_CAP) {
+    for (const key of liveTurns.keys()) {
+      if (key !== MAIN) {
+        liveTurns.delete(key)
+        if (liveTurns.size <= MAP_CAP) break
+      }
+    }
+  }
+  await update($, turns, cur => cappedRecord({ ...cur, [loop]: turnId }, MAP_CAP, MAIN), { lasts: 'transcript' })
   if (loop === MAIN && pendingPersonTurn) {
     pendingPersonTurn = false
     personTurns.push(turnId)
     if (personTurns.length > PERSON_TURN_CAP) personTurns.shift()
   }
-  if ((await read($, resumed))[loop] === 'pending') await update($, resumed, cur => ({ ...cur, [loop]: turnId }), { lasts: 'transcript' })
+  if ((await read($, resumed))[loop] === 'pending') {
+    await update($, resumed, cur => cappedRecord({ ...cur, [loop]: turnId }, MAP_CAP, MAIN), { lasts: 'transcript' })
+  }
 }
 
 export function resume($: EngineInterface): Promise<void> {
@@ -907,7 +990,8 @@ export async function statusText($: EngineInterface): Promise<string> {
 }
 
 export async function command($: EngineInterface, args: string): Promise<string> {
-  const parts = args.trim().split(/\s+/)
+  const rawArgs = typeof args === 'string' ? args : ''
+  const parts = rawArgs.trim().split(/\s+/)
   const head = parts[0] ?? ''
   const verb = head === '' ? 'status' : head.toLowerCase()
   if (verb === 'cancel') {
@@ -929,8 +1013,15 @@ export async function command($: EngineInterface, args: string): Promise<string>
     return 'Auto-retry pane opened.'
   }
   if (verb === 'demo') {
-    const raw = Number(parts[1] ?? 10)
-    const seconds = Number.isFinite(raw) ? Math.min(600, Math.max(1, Math.floor(raw))) : 10
+    const arg = parts[1]
+    if (arg !== undefined && !/^\d+(?:\.\d+)?$/.test(arg)) {
+      return 'Usage: /retry [status | cancel | now | on | off | open | demo [seconds]]'
+    }
+    const raw = arg === undefined ? 10 : Number(arg)
+    if (!Number.isFinite(raw) || raw < 1) {
+      return 'Usage: /retry [status | cancel | now | on | off | open | demo [seconds]]'
+    }
+    const seconds = Math.min(600, Math.floor(raw))
     await startDemo($, seconds)
     return `Demo wait of ${seconds}s started. Nothing is sent to the model.`
   }
