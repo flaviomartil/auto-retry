@@ -1,0 +1,20 @@
+{
+  "name": "auto-retry",
+  "version": "0.1.0",
+  "description": "Waits out rate limits, usage windows, overload and server errors, then resumes the conversation or its subagents by itself.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "maxWaitMinutes": {
+      "type": "number",
+      "default": 360,
+      "title": "Longest single wait, in minutes",
+      "description": "Longest single wait before auto-retry gives up, in minutes"
+    },
+    "maxAttempts": {
+      "type": "number",
+      "default": 10,
+      "title": "Attempts for short backoff",
+      "description": "How many short backoff attempts to make before giving up"
+    }
+  }
+}
