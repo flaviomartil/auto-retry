@@ -25,10 +25,11 @@ export type PlanInput = {
   maxWaitMs: number
   maxAttempts: number
   zone: string
+  startedAt: number
 }
 
 export type Plan =
-  | { kind: 'wait'; dueAt: number; waitMs: number; untilAt: number | null; source: 'backoff' | 'reset' }
+  | { kind: 'wait'; dueAt: number; waitMs: number; untilAt: number | null; source: 'backoff' | 'slow' | 'reset' }
   | { kind: 'stop'; reason: string }
 
 export const BASE_BACKOFF_MS = 2000
@@ -36,6 +37,8 @@ export const BACKOFF_CAP_MS = 10_000
 export const RETRY_AFTER_MAX_MS = 15 * 60_000
 export const RESET_MARGIN_MS = 30_000
 export const UNKNOWN_ATTEMPTS = 3
+export const SLOW_RETRY_MS = 60_000
+export const NEAR_FULL_PERCENT = 99
 export const DEFAULT_MAX_WAIT_MINUTES = 360
 export const DEFAULT_MAX_ATTEMPTS = 10
 export const RESET_SETTLE_MS = 120_000
@@ -94,6 +97,7 @@ const LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'release-notes',
 ])
 
+const NETWORK_ERROR = /connection (?:error|refused|reset|closed|lost)|fetch failed|network|socket hang up|timed? ?out|offline|\bE(?:CONNRESET|CONNREFUSED|NOTFOUND|TIMEDOUT|AI_AGAIN|PIPE|HOSTUNREACH|NETUNREACH)\b/i
 const CONTEXT_OVERFLOW = /prompt is too long|context (?:window|length)[^.\r\n]{0,80}(?:exceed|overflow|too long)|too many tokens|maximum context/i
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]{0,256}(?:\x07|\x1b\\)|[@-Z\\-_])/g
 const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]+/g
@@ -112,13 +116,14 @@ export function classifyFailure(input: FailureInput): Verdict {
   }
   if (kind === null) return { kind: 'retry', cause: causeFromText(details) }
   if (RETRY_KINDS.includes(kind)) return { kind: 'retry', cause: kind as RetryCause }
-  return { kind: 'retry', cause: 'unknown' }
+  return { kind: 'retry', cause: NETWORK_ERROR.test(details) ? 'network' : 'unknown' }
 }
 
 export function causeFromText(details: string): RetryCause {
   if (/overloaded/i.test(details)) return 'overloaded'
   if (/rate.?limit|hit your .{0,40}limit|usage limit|too many requests|\b429\b/i.test(details)) return 'rate_limit'
   if (/server error|internal error|service unavailable|\b50[234]\b/i.test(details)) return 'server_error'
+  if (NETWORK_ERROR.test(details)) return 'network'
   return 'unknown'
 }
 
@@ -134,7 +139,9 @@ export function causeLabel(cause: string, status: number | null): string {
       ? 'The API is overloaded'
       : cause === 'server_error'
         ? 'The API had a server error'
-        : 'The API returned an error'
+        : cause === 'network'
+          ? 'The connection failed'
+          : 'The API returned an error'
   return status === null ? base : `${base} (HTTP ${status})`
 }
 
@@ -142,6 +149,7 @@ export function causeShort(cause: string): string {
   if (cause === 'rate_limit') return 'Too many requests'
   if (cause === 'overloaded') return 'API overloaded'
   if (cause === 'server_error') return 'Server error'
+  if (cause === 'network') return 'No connection'
   if (cause === 'demo') return 'Demo'
   return 'Unknown error'
 }
@@ -150,6 +158,7 @@ export function causeNoun(cause: string): string {
   if (cause === 'rate_limit') return 'too many requests'
   if (cause === 'overloaded') return 'the API being overloaded'
   if (cause === 'server_error') return 'a server error'
+  if (cause === 'network') return 'a connection failure'
   return 'an unknown API error'
 }
 
@@ -194,12 +203,12 @@ export function modelScopeOf(text: string): string | null {
   return found === null ? null : (found[1] ?? '').toLowerCase()
 }
 
-export function exhaustedWindowReset(windows: readonly UsageWindow[], name: string | null, now: number): number | null {
+export function exhaustedWindowReset(windows: readonly UsageWindow[], name: string | null, now: number, minPercent = 100): number | null {
   let best: number | null = null
   for (const w of windows) {
     if (w.resetsAt === undefined) continue
     if (name !== null && w.kind !== name) continue
-    if (name === null && w.percentUsed < 100) continue
+    if (name === null && w.percentUsed < minPercent) continue
     const at = Date.parse(w.resetsAt)
     if (!Number.isFinite(at) || at <= now - RESET_SETTLE_MS) continue
     if (best === null || at < best) best = at
@@ -337,7 +346,11 @@ export function planWait(input: PlanInput): Plan {
     return { kind: 'stop', reason: `The API failed with an unknown error ${UNKNOWN_ATTEMPTS} times in a row.` }
   }
   if (input.attempt > input.maxAttempts) {
-    return { kind: 'stop', reason: `Still failing after ${input.maxAttempts} attempts.` }
+    const slowMs = Math.max(SLOW_RETRY_MS, backoffMs(input.attempt, input.jitter, input.hintMs))
+    if (input.now + slowMs - input.startedAt > input.maxWaitMs) {
+      return { kind: 'stop', reason: `Still failing after ${input.attempt - 1} attempts over ${waitLimitText(input.maxWaitMs)}.` }
+    }
+    return { kind: 'wait', dueAt: input.now + slowMs, waitMs: slowMs, untilAt: null, source: 'slow' }
   }
   const waitMs = backoffMs(input.attempt, input.jitter, input.hintMs)
   return { kind: 'wait', dueAt: input.now + waitMs, waitMs, untilAt: null, source: 'backoff' }

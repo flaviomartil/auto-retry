@@ -557,7 +557,7 @@ test('the pane message carries no internal kind or request id, and a subagent gi
   await timeline.unmount()
 })
 
-test('the attempt ceiling stops a short backoff after ten tries through the hooks', async ($, on) => {
+test('after ten short tries the retry slows to one a minute instead of stopping', async ($, on) => {
   const { sent, toasts, clock } = setup(on)
   await $.session.start(SESSION)
   for (let attempt = 1; attempt <= 10; attempt++) {
@@ -570,7 +570,40 @@ test('the attempt ceiling stops a short backoff after ten tries through the hook
   await $.classic.StopFailure(OVERLOADED)
   await clock.advance(13_000)
   expect(sent.length).toBe(10)
-  expect(toasts.some(text => text.includes('Still failing after 10 attempts'))).toBe(true)
+  await clock.advance(50_000)
+  expect(sent.length).toBe(11)
+  expect(toasts.some(text => text.includes('Still failing'))).toBe(false)
+})
+
+test('a failure that outlasts the short tries waits for a nearly full usage window to reset', async ($, on) => {
+  const { sent, clock } = setup(on, {
+    usage: { rateLimits: [{ kind: 'five_hour', percentUsed: 99.6, resetsAt: new Date(NOW + 3_600_000).toISOString() }] },
+  })
+  await $.session.start(SESSION)
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    await $.turn.start({ text: '', turnId: `t${attempt}` })
+    await $.classic.StopFailure(OVERLOADED)
+    await clock.advance(13_000)
+  }
+  expect(sent.length).toBe(10)
+  await $.turn.start({ text: '', turnId: 't11' })
+  await $.classic.StopFailure(OVERLOADED)
+  await clock.advance(600_000)
+  expect(sent.length).toBe(10)
+  await clock.set(NOW + 3_600_000 + 31_000)
+  expect(sent.length).toBe(11)
+})
+
+test('a dropped connection keeps retrying past three tries', async ($, on) => {
+  const { sent, toasts, clock } = setup(on)
+  await $.session.start(SESSION)
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    await $.turn.start({ text: '', turnId: `t${attempt}` })
+    await $.classic.StopFailure({ error: 'unknown', error_details: 'Connection error.' })
+    await clock.advance(61_000)
+  }
+  expect(sent.length).toBe(12)
+  expect(toasts.some(text => text.includes('unknown error'))).toBe(false)
 })
 
 test('a failed store write does not hide a wait that still fires', async ($, on) => {

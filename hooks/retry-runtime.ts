@@ -17,6 +17,7 @@ import {
   classifyFailure,
   cleanMessage,
   exhaustedWindowReset,
+  NEAR_FULL_PERCENT,
   kindFromText,
   localZone,
   loopOf,
@@ -501,7 +502,13 @@ async function planFor($: EngineInterface, f: Failure, cause: RetryCause, label:
   const attempt = incident.attempts + 1
   const windowName = windowOf(f.details)
   const parsed = parseReset(f.details, now, localZone())
-  const resetAt = cause === 'rate_limit' ? (parsed?.at ?? exhaustedWindowReset(await usageWindows($), windowName, now)) : null
+  const isLastResort = attempt > maxAttempts
+  let resetAt: number | null = cause === 'rate_limit' ? (parsed?.at ?? null) : null
+  if (resetAt === null && cause !== 'network' && (cause === 'rate_limit' || isLastResort)) {
+    const windows = await usageWindows($)
+    if (cause === 'rate_limit') resetAt = exhaustedWindowReset(windows, windowName, now) ?? exhaustedWindowReset(windows, null, now)
+    if (resetAt === null && isLastResort) resetAt = exhaustedWindowReset(windows, null, now, NEAR_FULL_PERCENT)
+  }
   const zone = parsed?.zone ?? localZone()
   const modelScope = modelScopeOf(f.details)
   const plan = planWait({
@@ -516,13 +523,14 @@ async function planFor($: EngineInterface, f: Failure, cause: RetryCause, label:
     maxWaitMs,
     maxAttempts,
     zone,
+    startedAt: incident.startedAt,
   })
   if (plan.kind === 'stop') {
     await giveUp($, f.loop, label, plan.reason, causeShort(cause), incident.attempts)
     return
   }
   const token = `${now}-${Math.random().toString(36).slice(2, 10)}`
-  const of = plan.source === 'reset' ? 0 : cause === 'unknown' ? UNKNOWN_ATTEMPTS : maxAttempts
+  const of = plan.source !== 'backoff' ? 0 : cause === 'unknown' ? UNKNOWN_ATTEMPTS : maxAttempts
   const wait: RetryWait = {
     loop: f.loop,
     agentId: agentIdOf(f.loop),

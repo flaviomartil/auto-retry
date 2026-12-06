@@ -14,7 +14,7 @@
       "type": "number",
       "default": 10,
       "title": "Attempts for short backoff",
-      "description": "How many short backoff attempts to make before giving up"
+      "description": "How many short backoff attempts to make before slowing to one retry a minute"
     }
   }
 }

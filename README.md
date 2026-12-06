@@ -1,6 +1,6 @@
 # auto-retry
 
-When a model request fails with a rate limit, an exhausted usage window, an overloaded API or a server error, auto-retry waits, shows a countdown in the row above the prompt and in the Auto-retry pane, then resumes the main conversation with a short prompt. Subagents that stopped on the same limit get one wait and are continued by id. Use /retry status, cancel, now, on, off, open or demo [seconds]. Fatal errors such as authentication or billing are never retried.
+When a model request fails with a rate limit, an exhausted usage window, an overloaded API or a server error, auto-retry waits, shows a countdown in the row above the prompt and in the Auto-retry pane, then resumes the main conversation with a short prompt. Subagents that stopped on the same limit get one wait and are continued by id. Use /retry status, cancel, now, on, off, open or demo [seconds]. After the short backoff attempts run out, it checks the usage windows once more and waits for a nearly full one to reset; otherwise it keeps retrying once a minute, a dropped connection included, until the longest wait (6 hours by default) has passed. Fatal errors such as authentication or billing are never retried.
 
 ## Resuming and the harness plugin
 

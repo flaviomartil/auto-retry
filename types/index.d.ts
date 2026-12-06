@@ -1,4 +1,4 @@
-export type RetryCause = 'rate_limit' | 'overloaded' | 'server_error' | 'unknown'
+export type RetryCause = 'rate_limit' | 'overloaded' | 'server_error' | 'network' | 'unknown'
 
 export type RetryWait = {
   loop: string

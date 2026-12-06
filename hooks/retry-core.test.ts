@@ -135,6 +135,9 @@ test('an exhausted usage window gives its reset; a window below 100 does not', (
   expect(exhaustedWindowReset(windows, null, NOW)).toBe(Date.UTC(2026, 11, 5, 12, 20))
   expect(exhaustedWindowReset([{ kind: 'five_hour', percentUsed: 60, resetsAt: '2026-12-05T12:20:00Z' }], null, NOW)).toBe(null)
   expect(exhaustedWindowReset(windows, 'seven_day', NOW)).toBe(null)
+  const nearly = [{ kind: 'five_hour', percentUsed: 99.4, resetsAt: '2026-12-05T12:20:00Z' }]
+  expect(exhaustedWindowReset(nearly, null, NOW)).toBe(null)
+  expect(exhaustedWindowReset(nearly, null, NOW, 99)).toBe(Date.UTC(2026, 11, 5, 12, 20))
 })
 
 test('a reset inside the ceiling is waited for, with the margin', () => {
@@ -150,6 +153,7 @@ test('a reset inside the ceiling is waited for, with the margin', () => {
     maxWaitMs: 6 * 3_600_000,
     maxAttempts: 10,
     zone: SAO_PAULO,
+    startedAt: NOW,
   })
   expect(plan).toEqual({ kind: 'wait', dueAt: NOW + 3_600_000 + 30_000, waitMs: 3_630_000, untilAt: NOW + 3_600_000, source: 'reset' })
 })
@@ -167,6 +171,7 @@ test('a reset beyond the ceiling stops and says when, and names the model switch
     maxWaitMs: 6 * 3_600_000,
     maxAttempts: 10,
     zone: SAO_PAULO,
+    startedAt: NOW,
   })
   expect(plan.kind).toBe('stop')
   if (plan.kind === 'stop') {
@@ -176,9 +181,13 @@ test('a reset beyond the ceiling stops and says when, and names the model switch
 })
 
 test('short backoff stops at the attempt ceiling and unknown errors stop after three', () => {
-  const base = { now: NOW, jitter: 0.5, hintMs: null, resetAt: null, windowName: null, modelScope: null, maxWaitMs: 6 * 3_600_000, maxAttempts: 10, zone: SAO_PAULO }
+  const base = { now: NOW, jitter: 0.5, hintMs: null, resetAt: null, windowName: null, modelScope: null, maxWaitMs: 6 * 3_600_000, maxAttempts: 10, zone: SAO_PAULO, startedAt: NOW }
   expect(planWait({ ...base, cause: 'overloaded', attempt: 2 })).toEqual({ kind: 'wait', dueAt: NOW + 4000, waitMs: 4000, untilAt: null, source: 'backoff' })
-  expect(planWait({ ...base, cause: 'overloaded', attempt: 11 }).kind).toBe('stop')
+  expect(planWait({ ...base, cause: 'overloaded', attempt: 11 })).toEqual({ kind: 'wait', dueAt: NOW + 60_000, waitMs: 60_000, untilAt: null, source: 'slow' })
+  expect(planWait({ ...base, cause: 'network', attempt: 40 }).kind).toBe('wait')
+  const late = planWait({ ...base, cause: 'network', attempt: 40, startedAt: NOW - 6 * 3_600_000 })
+  expect(late.kind).toBe('stop')
+  if (late.kind === 'stop') expect(late.reason).toBe('Still failing after 39 attempts over 6 hours.')
   expect(planWait({ ...base, cause: 'unknown', attempt: 3 }).kind).toBe('wait')
   expect(planWait({ ...base, cause: 'unknown', attempt: 4 }).kind).toBe('stop')
 })
@@ -247,6 +256,7 @@ test('the row keeps its width as the countdown moves and names the window and th
     attempt: 1,
     of: 0,
     zone: SAO_PAULO,
+    startedAt: NOW,
     restart: false,
     agents: [],
   }
@@ -271,6 +281,7 @@ test('the pane model names the cause, the attempt and the timeline states', () =
       { id: 'a', at: NOW, loop: 'main', label: 'Main conversation', cause: 'API overloaded', attempt: 2, of: 10, waitMs: 4000, state: 'superseded', outcome: 'superseded: the conversation answered' },
     ],
     zone: SAO_PAULO,
+    startedAt: NOW,
   })
   expect(model.isWaiting).toBe(false)
   expect(model.entries[0]?.color).toBe('subtle')
@@ -314,6 +325,7 @@ test('a long subagent row splits or fits, and every line stays inside the column
     attempt: 1,
     of: 0,
     zone: SAO_PAULO,
+    startedAt: NOW,
     restart: false,
     agents: [],
   }
@@ -359,4 +371,13 @@ test('parseAgentFailure ignores embedded text and multi-line labels', () => {
 test('cappedRecord bounds entries while preserving the kept key', () => {
   const input: Record<string, number> = { main: 0, a: 1, b: 2, c: 3, d: 4 }
   expect(cappedRecord(input, 3, 'main')).toEqual({ main: 0, c: 3, d: 4 })
+})
+
+test('a dropped connection is its own cause, whatever kind the failure carries', () => {
+  expect(causeFromText('Connection error.')).toBe('network')
+  expect(causeFromText('TypeError: fetch failed (ECONNRESET)')).toBe('network')
+  expect(causeFromText('Request timed out')).toBe('network')
+  expect(causeFromText('HTTP 429 too many requests, connection closed')).toBe('rate_limit')
+  expect(classifyFailure({ kind: 'unknown', details: 'getaddrinfo ENOTFOUND api.anthropic.com' })).toEqual({ kind: 'retry', cause: 'network' })
+  expect(classifyFailure({ kind: 'unknown', details: 'something odd' })).toEqual({ kind: 'retry', cause: 'unknown' })
 })
