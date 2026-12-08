@@ -1,0 +1,16 @@
+{
+  "name": "ai-harness-auto-retry",
+  "owner": {
+    "name": "AI Harness"
+  },
+  "plugins": [
+    {
+      "name": "auto-retry",
+      "source": "./",
+      "description": "Waits out rate limits, usage windows, overload and server errors, then resumes the conversation or its subagents by itself."
+    }
+  ],
+  "metadata": {
+    "description": "auto-retry for Claude Code: waits out rate limits and usage windows, then resumes the conversation."
+  }
+}
